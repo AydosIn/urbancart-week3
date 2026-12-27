@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from contextlib import contextmanager
 
 SCHEMA_SQL = """
 CREATE SCHEMA IF NOT EXISTS urbancart;
@@ -59,10 +60,55 @@ def create_tables(conn) -> None:
     conn.commit()
 
 
+@contextmanager
+def transaction(conn):
+    """A cursor in one transaction: commit at the end, or roll back and re-raise on any error."""
+    try:
+        with conn.cursor() as cur:
+            yield cur
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def load_sales(conn, business_date: dt.date, batches: dict) -> None:
     """T5. Write sales_lines, rejects and load_audit for this business day. Safe to re-run;
     one transaction."""
-    raise NotImplementedError
+    lines, rejects, audit = [], [], []
+    for store_id, batch in batches.items():
+        lines += [
+            (business_date, store_id, r["receipt_id"], r["line_no"], r["sold_at"], r["sku"], r["qty"],
+             r["unit_price"], r["discount"], r["amount"], r["payment"])
+            for r in batch.rows
+        ]
+        rejects += [
+            (business_date, store_id, batch.file_name, line_number, reason)
+            for line_number, reason in batch.rejects
+        ]
+        audit.append((business_date, store_id, batch.file_name, batch.rows_read, len(batch.rows),
+                      len(batch.rejects), batch.duplicates))
+
+    with transaction(conn) as cur:
+        # Delete the whole day, not only the stores in `batches`: nothing of an earlier run may stay.
+        cur.execute("DELETE FROM urbancart.sales_lines WHERE business_date = %s", (business_date,))
+        cur.execute("DELETE FROM urbancart.rejects WHERE business_date = %s", (business_date,))
+        cur.execute("DELETE FROM urbancart.load_audit WHERE business_date = %s", (business_date,))
+        if lines:
+            cur.executemany(
+                """INSERT INTO urbancart.sales_lines
+                       (business_date, store_id, receipt_id, line_no, sold_at, sku, qty,
+                        unit_price, discount, amount, payment)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""", lines)
+        if rejects:
+            cur.executemany(
+                """INSERT INTO urbancart.rejects (business_date, store_id, file_name, line_number, reason)
+                   VALUES (%s, %s, %s, %s, %s)""", rejects)
+        if audit:
+            cur.executemany(
+                """INSERT INTO urbancart.load_audit
+                       (business_date, store_id, file_name, rows_read, rows_loaded, rows_rejected, duplicates)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s)""", audit)
 
 
 def build_daily_summary(conn, business_date: dt.date) -> None:
